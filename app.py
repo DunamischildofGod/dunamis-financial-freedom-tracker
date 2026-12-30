@@ -33,20 +33,26 @@ def render_image_watermark(image_path: str = "assets/watermark.jpg", opacity: fl
     st.markdown(
         f"""
         <style>
-        [data-testid="stAppViewContainer"] > .main {{
-            position: relative;
+        [data-testid="stAppViewContainer"],
+        [data-testid="stHeader"],
+        .main,
+        .block-container {{
+            background: transparent !important;
         }}
         .dunamis-watermark {{
             position: fixed;
             inset: 0;
             pointer-events: none;
-            z-index: 999;
+            z-index: 0;
             background-image: url("data:image/jpeg;base64,{b64}");
             background-repeat: no-repeat;
-            background-position: center 52%;
+            background-position: center 46%;
             background-size: min(68vw, 320px) auto;
-            mix-blend-mode: multiply;
-            opacity: {opacity};
+            opacity: 0.10;
+        }}
+        [data-testid="stAppViewContainer"] > .main {{
+            position: relative;
+            z-index: 1;
         }}
         </style>
         <div class="dunamis-watermark"></div>
@@ -324,6 +330,7 @@ with st.sidebar:
                 st.success("Saved!")
                 st.rerun()
 
+render_image_watermark()
 st.title("Dunamis Financial Freedom Tracker")
 period = st.selectbox("Period", ["All Time", "This Month", "Today"], label_visibility="collapsed")
 df = load_user_entries(db, user["id"], period)
