@@ -21,7 +21,7 @@ CATEGORIES_BY_BUCKET = {
     "Investment": ["SACCO", "Treasury/Bonds", "Stocks", "Other"],
 }
 
-st.set_page_config(page_title="Freedom Tracker", layout="centered")
+st.set_page_config(page_title="Dunamis Financial Freedom Tracker", layout="centered")
 
 
 
@@ -33,21 +33,20 @@ def render_image_watermark(image_path: str = "assets/watermark.jpg", opacity: fl
     st.markdown(
         f"""
         <style>
+        [data-testid="stAppViewContainer"] > .main {{
+            position: relative;
+        }}
         .dunamis-watermark {{
             position: fixed;
             inset: 0;
             pointer-events: none;
-            z-index: 0;
+            z-index: 999;
             background-image: url("data:image/jpeg;base64,{b64}");
             background-repeat: no-repeat;
-            background-position: center 42%;
-            background-size: min(68vw, 340px) auto;
+            background-position: center 52%;
+            background-size: min(68vw, 320px) auto;
             mix-blend-mode: multiply;
             opacity: {opacity};
-        }}
-        .stApp > header, .block-container {{
-            position: relative;
-            z-index: 1;
         }}
         </style>
         <div class="dunamis-watermark"></div>
@@ -258,7 +257,7 @@ if "user" not in st.session_state:
 
 if not st.session_state.user:
     render_image_watermark()
-    st.title("Freedom Tracker — Sign In")
+    st.title("Dunamis Financial Freedom Tracker — Sign In")
     st.caption("Each account keeps its own ledger, CSV backup, and offline sync queue.")
     tab_login, tab_signup = st.tabs(["Sign In", "Create Account"])
 
@@ -325,7 +324,7 @@ with st.sidebar:
                 st.success("Saved!")
                 st.rerun()
 
-st.title("Freedom Tracker")
+st.title("Dunamis Financial Freedom Tracker")
 period = st.selectbox("Period", ["All Time", "This Month", "Today"], label_visibility="collapsed")
 df = load_user_entries(db, user["id"], period)
 all_df = load_user_entries(db, user["id"], "All Time")
