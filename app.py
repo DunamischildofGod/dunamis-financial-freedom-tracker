@@ -19,7 +19,43 @@ CATEGORIES_BY_BUCKET = {
     "Investment": ["SACCO", "Treasury/Bonds", "Stocks", "Other"],
 }
 
-st.set_page_config(page_title="Freedom Tracker", layout="centered")
+st.set_page_config(page_title="Dunamis Financial Freedom Tracker", layout="centered")
+
+def render_watermark() -> None:
+    svg = (
+        "<svg xmlns='http://www.w3.org/2000/svg' width='220' height='220' viewBox='0 0 220 220'>"
+        "<g fill='none' stroke='#111827' stroke-opacity='0.06' stroke-width='2'>"
+        "<circle cx='110' cy='110' r='74'/>"
+        "<path d='M78 142 V78 h30 a32 32 0 0 1 0 64 Z'/>"
+        "</g>"
+        "<text x='110' y='196' text-anchor='middle' fill='#111827' fill-opacity='0.06' "
+        "font-family='sans-serif' font-size='11' letter-spacing='2'>DUNAMIS</text>"
+        "</svg>"
+    )
+    import base64
+    encoded = base64.b64encode(svg.encode("utf-8")).decode("ascii")
+    st.markdown(
+        f"""
+        <style>
+        .dunamis-watermark {{
+            position: fixed;
+            inset: 0;
+            pointer-events: none;
+            z-index: 0;
+            background-image: url("data:image/svg+xml;base64,{encoded}");
+            background-repeat: repeat;
+            background-size: 220px 220px;
+        }}
+        .stApp > header, .block-container {{
+            position: relative;
+            z-index: 1;
+        }}
+        </style>
+        <div class="dunamis-watermark"></div>
+        """,
+        unsafe_allow_html=True,
+    )
+
 
 
 def get_database_url() -> str | None:
@@ -224,7 +260,7 @@ if "user" not in st.session_state:
     st.session_state.user = None
 
 if not st.session_state.user:
-    st.title("Freedom Tracker — Sign In")
+    st.title("Dunamis Financial Freedom Tracker — Sign In")
     st.caption("Each account keeps its own ledger, CSV backup, and offline sync queue.")
     tab_login, tab_signup = st.tabs(["Sign In", "Create Account"])
 
@@ -291,7 +327,7 @@ with st.sidebar:
                 st.success("Saved!")
                 st.rerun()
 
-st.title("Freedom Tracker")
+st.title("Dunamis Financial Freedom Tracker")
 period = st.selectbox("Period", ["All Time", "This Month", "Today"], label_visibility="collapsed")
 df = load_user_entries(db, user["id"], period)
 all_df = load_user_entries(db, user["id"], "All Time")
