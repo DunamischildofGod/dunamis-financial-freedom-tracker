@@ -1,4 +1,8 @@
+import hashlib
+import hmac
 import json
+import os
+import secrets
 import sqlite3
 import uuid
 from datetime import date
@@ -6,7 +10,6 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 
-DB_PATH = "tracker.db"
 BUCKETS = ["Income", "Daily Expense", "Monthly Expense", "Savings", "Investment"]
 CATEGORIES_BY_BUCKET = {
     "Income": ["Salary", "Allowance", "Business", "Gift", "Other"],
@@ -19,71 +22,187 @@ CATEGORIES_BY_BUCKET = {
 st.set_page_config(page_title="Freedom Tracker", layout="centered")
 
 
-def get_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    return conn
+def get_database_url() -> str | None:
+    try:
+        if "DATABASE_URL" in st.secrets:
+            return str(st.secrets["DATABASE_URL"])
+    except Exception:
+        pass
+    return os.getenv("DATABASE_URL")
 
 
-def init_db() -> None:
-    with get_conn() as conn:
-        conn.execute(
+def using_postgres() -> bool:
+    url = get_database_url()
+    return bool(url and url.startswith(("postgres://", "postgresql://")))
+
+
+def hash_password(password: str, salt: str | None = None) -> str:
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000)
+    return f"{salt}${digest.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        salt, expected = stored_hash.split("$", 1)
+    except ValueError:
+        return False
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000)
+    return hmac.compare_digest(digest.hex(), expected)
+
+
+class DB:
+    def __init__(self):
+        self.is_pg = using_postgres()
+        if self.is_pg:
+            import psycopg
+            from psycopg.rows import dict_row
+
+            self.conn = psycopg.connect(get_database_url(), row_factory=dict_row)
+        else:
+            self.conn = sqlite3.connect("tracker_multi.db", check_same_thread=False)
+            self.conn.row_factory = sqlite3.Row
+
+    def _sql(self, query: str) -> str:
+        return query.replace("?", "%s") if self.is_pg else query
+
+    def execute(self, query: str, params: tuple = ()):
+        cur = self.conn.cursor()
+        cur.execute(self._sql(query), params)
+        return cur
+
+    def commit(self):
+        self.conn.commit()
+
+
+def init_db(db: DB) -> None:
+    if db.is_pg:
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY,
+                email TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        db.execute(
             """
             CREATE TABLE IF NOT EXISTS entries (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                client_id TEXT,
+                id SERIAL PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                client_id TEXT NOT NULL,
                 entry_date TEXT NOT NULL,
                 bucket TEXT NOT NULL,
                 category TEXT NOT NULL,
-                amount REAL NOT NULL
+                amount DOUBLE PRECISION NOT NULL,
+                UNIQUE (user_id, client_id)
             )
             """
         )
-        cols = [r["name"] for r in conn.execute("PRAGMA table_info(entries)").fetchall()]
-        if "client_id" not in cols:
-            conn.execute("ALTER TABLE entries ADD COLUMN client_id TEXT")
-        conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_entries_client_id ON entries(client_id)"
-        )
-        # Backfill NULL client_ids on older rows so uniqueness stays clean
-        missing = conn.execute("SELECT id FROM entries WHERE client_id IS NULL").fetchall()
-        for row in missing:
-            conn.execute(
-                "UPDATE entries SET client_id = ? WHERE id = ?",
-                (f"legacy-{row['id']}", row["id"]),
+    else:
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY,
+                email TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
             )
+            """
+        )
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL,
+                client_id TEXT NOT NULL,
+                entry_date TEXT NOT NULL,
+                bucket TEXT NOT NULL,
+                category TEXT NOT NULL,
+                amount REAL NOT NULL,
+                UNIQUE (user_id, client_id)
+            )
+            """
+        )
+    db.commit()
 
 
-def insert_entries(rows: list[dict]) -> tuple[int, int]:
-    inserted = 0
+def create_user(db: DB, email: str, password: str) -> tuple[bool, str]:
+    clean_email = email.strip().lower()
+    if "@" not in clean_email or len(password) < 6:
+        return False, "Use a valid email and a password of at least 6 characters."
+    existing = db.execute("SELECT id FROM users WHERE email = ?", (clean_email,)).fetchone()
+    if existing:
+        return False, "An account with that email already exists."
+    user_id = str(uuid.uuid4())
+    db.execute(
+        "INSERT INTO users (id, email, password_hash) VALUES (?, ?, ?)",
+        (user_id, clean_email, hash_password(password)),
+    )
+    db.commit()
+    return True, user_id
+
+
+def authenticate_user(db: DB, email: str, password: str) -> dict | None:
+    clean_email = email.strip().lower()
+    row = db.execute(
+        "SELECT id, email, password_hash FROM users WHERE email = ?",
+        (clean_email,),
+    ).fetchone()
+    if not row or not verify_password(password, row["password_hash"]):
+        return None
+    return {"id": row["id"], "email": row["email"]}
+
+
+def insert_entries(db: DB, user_id: str, rows: list[dict]) -> tuple[int, int]:
+    added = 0
     skipped = 0
-    with get_conn() as conn:
-        for row in rows:
-            cid = (row.get("client_id") or "").strip() or str(uuid.uuid4())
-            entry_date = str(row["entry_date"]).strip()
-            bucket = str(row["bucket"]).strip()
-            category = (str(row.get("category") or "General")).strip() or "General"
-            amount = float(row["amount"])
-            cur = conn.execute(
+    for row in rows:
+        cid = (str(row.get("client_id") or "")).strip() or str(uuid.uuid4())
+        entry_date = str(row["entry_date"]).strip()
+        bucket = str(row["bucket"]).strip()
+        category = (str(row.get("category") or "General")).strip() or "General"
+        amount = float(row["amount"])
+        if amount <= 0:
+            continue
+        if db.is_pg:
+            cur = db.execute(
                 """
-                INSERT OR IGNORE INTO entries (client_id, entry_date, bucket, category, amount)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO entries (user_id, client_id, entry_date, bucket, category, amount)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT (user_id, client_id) DO NOTHING
                 """,
-                (cid, entry_date, bucket, category, amount),
+                (user_id, cid, entry_date, bucket, category, amount),
             )
-            if cur.rowcount > 0:
-                inserted += 1
-            else:
-                skipped += 1
-    return inserted, skipped
+        else:
+            cur = db.execute(
+                """
+                INSERT OR IGNORE INTO entries (user_id, client_id, entry_date, bucket, category, amount)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (user_id, cid, entry_date, bucket, category, amount),
+            )
+        if cur.rowcount > 0:
+            added += 1
+        else:
+            skipped += 1
+    db.commit()
+    return added, skipped
 
 
-def load_entries(period: str) -> pd.DataFrame:
-    with get_conn() as conn:
-        df = pd.read_sql_query(
-            "SELECT id, entry_date, bucket, category, amount FROM entries ORDER BY id DESC",
-            conn,
-        )
+def load_user_entries(db: DB, user_id: str, period: str) -> pd.DataFrame:
+    rows = db.execute(
+        """
+        SELECT id, entry_date, bucket, category, amount
+        FROM entries
+        WHERE user_id = ?
+        ORDER BY id DESC
+        """,
+        (user_id,),
+    ).fetchall()
+    df = pd.DataFrame([dict(r) for r in rows])
     if df.empty:
         return df
     df["parsed_date"] = pd.to_datetime(df["entry_date"], errors="coerce")
@@ -98,47 +217,84 @@ def load_entries(period: str) -> pd.DataFrame:
     return df.drop(columns=["parsed_date"])
 
 
-init_db()
+db = DB()
+init_db(db)
 
-# Sidebar: Online entry form
+if "user" not in st.session_state:
+    st.session_state.user = None
+
+if not st.session_state.user:
+    st.title("Freedom Tracker — Sign In")
+    st.caption("Each account keeps its own ledger, CSV backup, and offline sync queue.")
+    tab_login, tab_signup = st.tabs(["Sign In", "Create Account"])
+
+    with tab_login:
+        with st.form("login_form"):
+            email = st.text_input("Email")
+            password = st.text_input("Password", type="password")
+            if st.form_submit_button("Sign In", type="primary"):
+                user = authenticate_user(db, email, password)
+                if user:
+                    st.session_state.user = user
+                    st.rerun()
+                else:
+                    st.error("Invalid email or password.")
+
+    with tab_signup:
+        with st.form("signup_form"):
+            new_email = st.text_input("Email", key="su_email")
+            new_password = st.text_input("Password (min 6 chars)", type="password", key="su_pass")
+            if st.form_submit_button("Create Account"):
+                ok, result = create_user(db, new_email, new_password)
+                if ok:
+                    st.session_state.user = {"id": result, "email": new_email.strip().lower()}
+                    st.rerun()
+                else:
+                    st.error(result)
+    st.stop()
+
+user = st.session_state.user
+queue_key = f"dunamis_offline_queue_v1_{user['id']}"
+
 with st.sidebar:
+    st.caption(f"Signed in as **{user['email']}**")
+    if st.button("Sign Out"):
+        st.session_state.user = None
+        st.rerun()
+
+    st.divider()
     st.header("Log Entry")
     with st.form("online_entry_form", clear_on_submit=True):
         entry_date = st.date_input("Date", value=date.today())
         bucket = st.selectbox("Bucket", BUCKETS)
-        default_cats = CATEGORIES_BY_BUCKET.get(bucket, ["General"])
-        category = st.selectbox("Category", default_cats)
+        category = st.selectbox("Category", CATEGORIES_BY_BUCKET.get(bucket, ["General"]))
         custom_cat = st.text_input("Or custom category (optional)")
         amount = st.number_input("Amount (UGX)", min_value=0.0, step=500.0)
-        submitted = st.form_submit_button("Save Entry", type="primary")
-
-    if submitted:
-        if amount <= 0:
-            st.error("Enter an amount greater than 0.")
-        else:
-            final_cat = custom_cat.strip() or category
-            added, _ = insert_entries(
-                [
-                    {
-                        "client_id": str(uuid.uuid4()),
-                        "entry_date": entry_date.isoformat(),
-                        "bucket": bucket,
-                        "category": final_cat,
-                        "amount": amount,
-                    }
-                ]
-            )
-            if added:
+        if st.form_submit_button("Save Entry", type="primary"):
+            if amount <= 0:
+                st.error("Enter an amount greater than 0.")
+            else:
+                final_cat = custom_cat.strip() or category
+                insert_entries(
+                    db,
+                    user["id"],
+                    [
+                        {
+                            "client_id": str(uuid.uuid4()),
+                            "entry_date": entry_date.isoformat(),
+                            "bucket": bucket,
+                            "category": final_cat,
+                            "amount": amount,
+                        }
+                    ],
+                )
                 st.success("Saved!")
                 st.rerun()
 
 st.title("Freedom Tracker")
-
 period = st.selectbox("Period", ["All Time", "This Month", "Today"], label_visibility="collapsed")
-df = load_entries(period)
-
-with get_conn() as conn:
-    all_df = pd.read_sql_query("SELECT entry_date, bucket, amount FROM entries", conn)
+df = load_user_entries(db, user["id"], period)
+all_df = load_user_entries(db, user["id"], "All Time")
 
 income = df.loc[df["bucket"] == "Income", "amount"].sum() if not df.empty else 0.0
 expenses = (
@@ -165,60 +321,48 @@ st.metric("Spent Today", f"UGX {spent_today:,.0f}")
 
 st.subheader("Recent Entries")
 if df.empty:
-    st.info("No entries yet. Open the sidebar (>>) to log your first entry.")
+    st.info("No entries yet for this account. Open the sidebar (>>) to log your first entry.")
 else:
     st.dataframe(df, use_container_width=True, hide_index=True)
-    csv_bytes = df.to_csv(index=False).encode("utf-8")
     st.download_button(
         "Backup Ledger (CSV)",
-        data=csv_bytes,
+        data=df.to_csv(index=False).encode("utf-8"),
         file_name=f"freedom_tracker_{date.today().isoformat()}.csv",
         mime="text/csv",
     )
 
 st.divider()
 st.subheader("Offline Queue & Sync")
-st.caption(
-    "When connection drops, queue drafts into browser storage, then paste/sync the JSON array once online."
-)
-
 with st.form("offline_draft_form", clear_on_submit=True):
     q_date = st.text_input("Date (YYYY-MM-DD)", value=date.today().isoformat())
     q_bucket = st.selectbox("Bucket", BUCKETS, key="q_bucket")
     q_category = st.text_input("Category", value="Transport", key="q_cat")
     q_amount = st.number_input("Amount (UGX)", min_value=0.0, step=500.0, key="q_amt")
-    queue_btn = st.form_submit_button("Save to Offline Queue")
+    if st.form_submit_button("Save to Offline Queue"):
+        if q_amount <= 0:
+            st.error("Enter an amount greater than 0.")
+        else:
+            draft = {
+                "client_id": str(uuid.uuid4()),
+                "entry_date": q_date.strip(),
+                "bucket": q_bucket,
+                "category": q_category.strip() or "General",
+                "amount": q_amount,
+            }
+            components.html(
+                f"""
+                <script>
+                  const KEY = {json.dumps(queue_key)};
+                  const rows = JSON.parse(localStorage.getItem(KEY) || "[]");
+                  rows.push({json.dumps(draft)});
+                  localStorage.setItem(KEY, JSON.stringify(rows));
+                </script>
+                """,
+                height=0,
+            )
+            st.success("Draft queued for your account in browser storage.")
 
-if queue_btn:
-    if q_amount <= 0:
-        st.error("Enter an amount greater than 0.")
-    else:
-        draft = {
-            "client_id": str(uuid.uuid4()),
-            "entry_date": q_date.strip(),
-            "bucket": q_bucket,
-            "category": q_category.strip() or "General",
-            "amount": q_amount,
-        }
-        components.html(
-            f"""
-            <script>
-              const KEY = "dunamis_offline_queue_v1";
-              const rows = JSON.parse(localStorage.getItem(KEY) || "[]");
-              rows.push({json.dumps(draft)});
-              localStorage.setItem(KEY, JSON.stringify(rows));
-            </script>
-            """,
-            height=0,
-        )
-        st.success("Draft added to browser localStorage queue.")
-
-queue_json = st.text_area(
-    "Queued JSON to Sync",
-    placeholder='[{"client_id":"...","entry_date":"2026-12-30","bucket":"Daily Expense","category":"Transport","amount":5000}]',
-    height=110,
-)
-
+queue_json = st.text_area("Queued JSON to Sync", height=110)
 c1, c2 = st.columns(2)
 with c1:
     if st.button("Sync Queue", type="primary"):
@@ -227,18 +371,17 @@ with c1:
             if not isinstance(payload, list):
                 st.error("JSON must be a list of entry objects.")
             else:
-                added, dupes = insert_entries(payload)
+                added, dupes = insert_entries(db, user["id"], payload)
                 st.success(f"Synced {added} new; skipped {dupes} duplicate(s).")
                 st.rerun()
         except Exception as exc:
             st.error(f"Sync failed: {exc}")
-
 with c2:
     if st.button("Clear Browser Queue"):
         components.html(
-            """
-            <script>localStorage.removeItem("dunamis_offline_queue_v1");</script>
+            f"""
+            <script>localStorage.removeItem({json.dumps(queue_key)});</script>
             """,
             height=0,
         )
-        st.info("Cleared browser queue.")
+        st.info("Cleared browser queue for your account.")
